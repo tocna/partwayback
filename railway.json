@@ -1,0 +1,12 @@
+[IO.File]::WriteAllText("$PWD\railway.json", @'
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": { "builder": "RAILPACK" },
+  "deploy": {
+    "preDeployCommand": ["python manage.py migrate --noinput"],
+    "startCommand": "python manage.py collectstatic --noinput && gunicorn config.wsgi --bind 0.0.0.0:$PORT --workers 3 --timeout 60",
+    "healthcheckPath": "/health/",
+    "restartPolicyType": "ON_FAILURE"
+  }
+}
+'@)
