@@ -157,10 +157,10 @@ SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
 SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "generations")
 
 # ---------------------------------------------------------------------------
-# fal.ai (image generation). Server side only, never send this to the app.
+# Replicate (image generation). Server side only, never send this to the app.
 # ---------------------------------------------------------------------------
-FAL_KEY = os.environ.get("FAL_KEY", "")
-FAL_MODEL = os.environ.get("FAL_MODEL", "fal-ai/nano-banana/edit")
+REPLICATE_API_TOKEN = os.environ.get("REPLICATE_API_TOKEN", "")
+REPLICATE_MODEL = os.environ.get("REPLICATE_MODEL", "google/nano-banana")
 GENERATION_TIMEOUT_SECONDS = int(os.environ.get("GENERATION_TIMEOUT_SECONDS", "300"))
 
 # ---------------------------------------------------------------------------

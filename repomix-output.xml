@@ -85,7 +85,6 @@ generations/tests.py
 generations/urls.py
 generations/views.py
 manage.py
-package.json
 payments/__init__.py
 payments/admin.py
 payments/apps.py
@@ -98,7 +97,7 @@ payments/services.py
 payments/tests.py
 payments/urls.py
 payments/views.py
-Procfile
+railway.json
 README.md
 requirements.txt
 </directory_structure>
@@ -2150,14 +2149,6 @@ if __name__ == "__main__":
     main()
 </file>
 
-<file path="package.json">
-{
-  "dependencies": {
-    "@fal-ai/client": "^1.11.0"
-  }
-}
-</file>
-
 <file path="payments/__init__.py">
 
 </file>
@@ -2746,10 +2737,6 @@ class PaystackWebhookView(APIView):
         return Response(status=status.HTTP_200_OK)
 </file>
 
-<file path="Procfile">
-web: python manage.py collectstatic --noinput && python manage.py migrate --noinput && gunicorn config.wsgi --bind 0.0.0.0:$PORT --workers 3
-</file>
-
 <file path="README.md">
 # Face Styles Backend (Django)
 
@@ -2835,6 +2822,18 @@ python-dotenv>=1.0
 fal-client>=0.7
 Pillow>=10.4
 httpx>=0.27
+</file>
+
+<file path="railway.json">
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": { "builder": "RAILPACK" },
+  "deploy": {
+    "startCommand": "python manage.py migrate --noinput && python manage.py collectstatic --noinput && gunicorn config.wsgi --bind 0.0.0.0:$PORT --workers 3 --timeout 60",
+    "healthcheckPath": "/health/",
+    "restartPolicyType": "ON_FAILURE"
+  }
+}
 </file>
 
 </files>

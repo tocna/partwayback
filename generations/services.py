@@ -1,14 +1,13 @@
 """Generation lifecycle.
 
-start_generation: spend a credit, store the original, queue the job on fal.
-refresh_generation: called on every status poll. If fal is done, store the result.
+start_generation: spend a credit, store the original, queue the job on Replicate.
+refresh_generation: called on every status poll. If Replicate is done, store the result.
 Any failure refunds the credit exactly once (refund_spend is idempotent).
 """
 
 import logging
 from datetime import timedelta
 
-import fal_client
 import httpx
 from django.conf import settings
 from django.db import transaction
@@ -25,13 +24,44 @@ from .styles import DEFAULT_COLOR, build_prompt
 log = logging.getLogger(__name__)
 Status = Generation.Status
 
+REPLICATE_API = "https://api.replicate.com/v1"
+TERMINAL = {"succeeded", "failed", "canceled", "aborted"}
+
 
 class GenerationStartError(Exception):
     pass
 
 
-def _fal() -> fal_client.SyncClient:
-    return fal_client.SyncClient(key=settings.FAL_KEY)
+def _headers() -> dict:
+    return {"Authorization": f"Bearer {settings.REPLICATE_API_TOKEN}"}
+
+
+def _submit(prompt: str, image_url: str) -> str:
+    """Start a Replicate prediction and return its id."""
+    res = httpx.post(
+        f"{REPLICATE_API}/models/{settings.REPLICATE_MODEL}/predictions",
+        json={
+            "input": {
+                "prompt": prompt,
+                "image_input": [image_url],
+                "output_format": "jpg",
+            }
+        },
+        headers=_headers(),
+        timeout=30,
+    )
+    res.raise_for_status()
+    return res.json()["id"]
+
+
+def _get_prediction(prediction_id: str) -> dict:
+    res = httpx.get(
+        f"{REPLICATE_API}/predictions/{prediction_id}",
+        headers=_headers(),
+        timeout=30,
+    )
+    res.raise_for_status()
+    return res.json()
 
 
 def _mark_failed(gen: Generation, message: str) -> Generation:
@@ -63,16 +93,8 @@ def start_generation(user_id, email: str, style: str, image_bytes: bytes, color:
         gen.original_path = original_path
 
         image_url = storage.sign_urls([original_path], expires_in=3600)[original_path]
-        handler = _fal().submit(
-            settings.FAL_MODEL,
-            arguments={
-                "prompt": build_prompt(style, color),
-                "image_urls": [image_url],
-                "num_images": 1,
-                "output_format": "jpeg",
-            },
-        )
-        gen.fal_request_id = handler.request_id
+        # The column is still called fal_request_id; it now stores the Replicate prediction id.
+        gen.fal_request_id = _submit(build_prompt(style, color), image_url)
         gen.save()
     except Exception:
         log.exception("Could not start generation %s", gen.id)
@@ -91,11 +113,11 @@ def refresh_generation(gen: Generation) -> Generation:
 
     if not timed_out:
         try:
-            status = _fal().status(settings.FAL_MODEL, gen.fal_request_id)
+            prediction = _get_prediction(gen.fal_request_id)
         except Exception:
-            log.exception("fal status check failed for %s", gen.id)
+            log.exception("Replicate status check failed for %s", gen.id)
             return gen  # transient, the next poll will try again
-        if not isinstance(status, fal_client.Completed):
+        if prediction.get("status") not in TERMINAL:
             return gen
 
     return _settle(gen.pk, timed_out)
@@ -112,8 +134,16 @@ def _settle(gen_id, timed_out: bool) -> Generation:
             return _mark_failed(gen, "The generation timed out. Your credit was refunded.")
 
         try:
-            result = _fal().result(settings.FAL_MODEL, gen.fal_request_id)
-            image_url = result["images"][0]["url"]
+            prediction = _get_prediction(gen.fal_request_id)
+            if prediction.get("status") != "succeeded":
+                raise RuntimeError(
+                    f"Prediction ended as {prediction.get('status')}: {prediction.get('error')}"
+                )
+
+            # Some models return one URL string, others a list of URLs.
+            output = prediction["output"]
+            image_url = output if isinstance(output, str) else output[0]
+
             response = httpx.get(image_url, timeout=60, follow_redirects=True)
             response.raise_for_status()
 

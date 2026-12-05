@@ -1,9 +1,8 @@
 import uuid
 from datetime import timedelta
 from io import BytesIO
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import fal_client
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.utils import timezone
@@ -29,21 +28,15 @@ class GenerationFlowTests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(user=SupabaseUser(self.user, "a@b.com"))
 
-        self.fal = MagicMock()
-        self.fal.submit.return_value.request_id = "req-1"
-
-        patches = [
-            patch("generations.services._fal", return_value=self.fal),
-            patch("generations.storage.upload"),
-            patch("generations.storage.delete"),
-            patch(
-                "generations.storage.sign_urls",
-                side_effect=lambda paths, expires_in=3600: {p: f"https://signed/{p}" for p in paths if p},
-            ),
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+        self.submit = patch("generations.services._submit", return_value="pred-1").start()
+        self.get_pred = patch("generations.services._get_prediction").start()
+        patch("generations.storage.upload").start()
+        patch("generations.storage.delete").start()
+        patch(
+            "generations.storage.sign_urls",
+            side_effect=lambda paths, expires_in=3600: {p: f"https://signed/{p}" for p in paths if p},
+        ).start()
+        self.addCleanup(patch.stopall)
 
     def balance(self):
         return Wallet.objects.get(user_id=self.user).balance
@@ -61,8 +54,10 @@ class GenerationFlowTests(TestCase):
         self.assertEqual(res.json()["color"], "original")
         self.assertEqual(self.balance(), 1)
 
-        self.fal.status.return_value = MagicMock(spec=fal_client.Completed)
-        self.fal.result.return_value = {"images": [{"url": "https://fal/img.jpg"}]}
+        self.get_pred.return_value = {
+            "status": "succeeded",
+            "output": "https://replicate.delivery/img.jpg",
+        }
         with patch("generations.services.httpx.get") as get:
             get.return_value.content = b"jpg-bytes"
             res = self.client.get(f"/api/generations/{res.json()['id']}/")
@@ -71,47 +66,68 @@ class GenerationFlowTests(TestCase):
         self.assertIsNotNone(res.json()["result_url"])
         self.assertEqual(self.balance(), 1)
 
+    def test_success_when_output_is_a_list(self):
+        res = self.post()
+        self.get_pred.return_value = {
+            "status": "succeeded",
+            "output": ["https://replicate.delivery/img.jpg"],
+        }
+        with patch("generations.services.httpx.get") as get:
+            get.return_value.content = b"jpg-bytes"
+            res = self.client.get(f"/api/generations/{res.json()['id']}/")
+        self.assertEqual(res.json()["status"], "succeeded")
+
     def test_color_is_saved_and_used_in_prompt(self):
         res = self.post(style="bob", color="rose_gold")
         self.assertEqual(res.status_code, 202)
         self.assertEqual(res.json()["color"], "rose_gold")
         self.assertEqual(Generation.objects.get().color, "rose_gold")
-        prompt = self.fal.submit.call_args.kwargs["arguments"]["prompt"]
+        prompt = self.submit.call_args.args[0]
         self.assertIn("rose gold", prompt)
         self.assertNotIn("Keep the current hair colour", prompt)
 
     def test_default_color_keeps_current_colour_in_prompt(self):
         self.post(style="bob")
-        prompt = self.fal.submit.call_args.kwargs["arguments"]["prompt"]
+        prompt = self.submit.call_args.args[0]
         self.assertIn("Keep the current hair colour", prompt)
 
     def test_unknown_color_rejected_without_charge(self):
         res = self.post(style="bob", color="nope")
         self.assertEqual(res.status_code, 400)
-        self.fal.submit.assert_not_called()
+        self.submit.assert_not_called()
         self.assertEqual(Generation.objects.count(), 0)
         self.assertFalse(Wallet.objects.filter(user_id=self.user, balance__lt=2).exists())
 
     def test_still_processing_keeps_credit_spent(self):
         res = self.post()
-        self.fal.status.return_value = MagicMock()  # not Completed
+        self.get_pred.return_value = {"status": "processing"}
         res = self.client.get(f"/api/generations/{res.json()['id']}/")
         self.assertEqual(res.json()["status"], "processing")
         self.assertEqual(self.balance(), 1)
 
-    def test_fal_submit_failure_refunds(self):
-        self.fal.submit.side_effect = RuntimeError("fal down")
+    def test_submit_failure_refunds(self):
+        self.submit.side_effect = RuntimeError("replicate down")
         res = self.post()
         self.assertEqual(res.status_code, 502)
         self.assertEqual(self.balance(), 2)
         self.assertEqual(CreditTransaction.objects.filter(kind="refund").count(), 1)
         self.assertEqual(Generation.objects.get().status, "failed")
 
-    def test_result_failure_refunds(self):
+    def test_failed_prediction_refunds(self):
         res = self.post()
-        self.fal.status.return_value = MagicMock(spec=fal_client.Completed)
-        self.fal.result.side_effect = RuntimeError("model error")
+        self.get_pred.return_value = {"status": "failed", "error": "model error"}
         res = self.client.get(f"/api/generations/{res.json()['id']}/")
+        self.assertEqual(res.json()["status"], "failed")
+        self.assertEqual(self.balance(), 2)
+
+    def test_result_download_failure_refunds(self):
+        res = self.post()
+        self.get_pred.return_value = {
+            "status": "succeeded",
+            "output": "https://replicate.delivery/img.jpg",
+        }
+        with patch("generations.services.httpx.get", side_effect=RuntimeError("download failed")):
+            res = self.client.get(f"/api/generations/{res.json()['id']}/")
         self.assertEqual(res.json()["status"], "failed")
         self.assertEqual(self.balance(), 2)
 
@@ -131,11 +147,11 @@ class GenerationFlowTests(TestCase):
         self.assertEqual(self.balance(), 2)
         self.assertEqual(CreditTransaction.objects.filter(kind="refund").count(), 1)
 
-    def test_no_credits_returns_402_and_does_not_call_fal(self):
+    def test_no_credits_returns_402_and_does_not_call_replicate(self):
         credit_services.adjust_credits(self.user, -2)
         res = self.post()
         self.assertEqual(res.status_code, 402)
-        self.fal.submit.assert_not_called()
+        self.submit.assert_not_called()
         self.assertEqual(Generation.objects.count(), 0)
 
     def test_bad_file_rejected_without_charge(self):
@@ -161,8 +177,10 @@ class GenerationFlowTests(TestCase):
 
     def test_delete_removes_generation(self):
         res = self.post()
-        self.fal.status.return_value = MagicMock(spec=fal_client.Completed)
-        self.fal.result.return_value = {"images": [{"url": "https://fal/img.jpg"}]}
+        self.get_pred.return_value = {
+            "status": "succeeded",
+            "output": "https://replicate.delivery/img.jpg",
+        }
         with patch("generations.services.httpx.get") as get:
             get.return_value.content = b"jpg"
             self.client.get(f"/api/generations/{res.json()['id']}/")
